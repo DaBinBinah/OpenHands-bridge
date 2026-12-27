@@ -2,7 +2,8 @@ import { randomUUID } from "node:crypto"
 import { api, cancelled, errorResponse, fail, looksLikeCredits, outOfCredits, redact, sleep } from "./http.mjs"
 import { conversationUrl, PROVIDER_ID } from "./manifest.mjs"
 import { bareModel } from "./models.mjs"
-import { composeMessage, conversationKey, systemText, titleOf, userTexts } from "./conversations.mjs"
+import { composeMessage, splitTurns, stateKey, stateOf, systemText, titleOf, usersOf } from "./conversations.mjs"
+import { NO_LOCAL, readCall, readTools } from "./tools.mjs"
 
 const CONVERSATIONS = "/api/v1/app-conversations"
 export const TIMING = {
@@ -44,19 +45,18 @@ export function readEvent(event) {
   return {}
 }
 
-const locks = new Map()
-async function withLock(id, task) {
-  const before = locks.get(id) ?? Promise.resolve()
-  const run = before.catch(() => {}).then(task)
-  locks.set(id, run)
-  try {
-    return await run
-  } finally {
-    if (locks.get(id) === run) locks.delete(id)
-  }
+// 等一个已经发出去的请求；用户取消时立刻返回，但请求本身不中断，好知道云端到底收没收到。
+function untilAborted(promise, signal) {
+  if (!signal) return promise
+  return new Promise((resolve, reject) => {
+    const stop = () => reject(cancelled())
+    if (signal.aborted) stop()
+    else signal.addEventListener("abort", stop, { once: true })
+    promise.then(resolve, reject).finally(() => signal.removeEventListener("abort", stop))
+  })
 }
 
-export async function runTurn({ key, account = "", body, store, signal, fetchImpl, includeSystem = false, onText = () => {}, onActivity = () => {}, timing = {} }) {
+export async function runTurn({ key, account = "", body, store, signal, fetchImpl, includeSystem = false, clientTools = true, onText = () => {}, onActivity = () => {}, timing = {} }) {
   const t = { ...TIMING, ...timing }
   const call = (path, options = {}) => api(path, { key, signal, fetchImpl, ...options })
   // 轮询途中偶发的网络错误、限流和 5xx 不该丢掉整轮对话。
@@ -78,17 +78,27 @@ export async function runTurn({ key, account = "", body, store, signal, fetchImp
   }
 
   const model = bareModel(body?.model)
-  const users = userTexts(body?.messages)
+  const tools = readTools(body, clientTools)
+  const turns = splitTurns(body?.messages)
+  const users = usersOf([...turns.known, ...turns.fresh])
   if (!model) throw fail(400, "缺少模型名", { type: "invalid_request_error" })
-  if (!users.length) throw fail(400, "没有可发送的用户消息", { type: "invalid_request_error" })
-  const keyAfter = conversationKey(account, model, users)
+  if (!turns.fresh.length) throw fail(400, "没有可发送的用户消息", { type: "invalid_request_error" })
+  const scope = [account, model, tools.fingerprint]
 
   const seen = new Set()
   let id = ""
-  let taskId = ""
+  // 已经发出、还没落定的请求（创建会话或发消息）。
+  let pending
+  let delivering = false
   let state = null
   let cursor
   let startTokens = null
+
+  const deliver = (path, content) => {
+    if (signal?.aborted) throw cancelled()
+    pending = api(path, { key, fetchImpl, method: "POST", body: content, timeoutMs: 90_000 })
+    return untilAborted(pending, signal)
+  }
 
   const waitForSandbox = async () => {
     const until = Date.now() + t.startLimitMs
@@ -112,37 +122,50 @@ export async function runTurn({ key, account = "", body, store, signal, fetchImp
       await call(`/api/v1/sandboxes/${encodeURIComponent(state.sandbox_id)}/resume`, { method: "POST", timeoutMs: 90_000 })
     }
     if (state.sandbox_status !== "RUNNING" && !(await waitForSandbox())) return false
+    // 这时再发消息，OpenHands 会当成用户同意了那个操作。
+    if (state.execution_status === "waiting_for_confirmation") throw fail(409, `云端智能体还在等你确认一个操作，请先到这里处理，再回来继续：${conversationUrl(id)}`)
     const latest = await call(`/api/v1/conversation/${known}/events/search`, { query: { sort_order: "TIMESTAMP_DESC", limit: 100, exclude_full_state: true } })
     for (const e of latest?.items ?? []) seen.add(e.id)
     cursor = latest?.items?.[0]?.timestamp
     startTokens = state.metrics?.accumulated_token_usage ?? null
     // 发消息不重试：失败时无法确定对方有没有收到，重发会让任务执行两次。
-    await call(`${CONVERSATIONS}/${known}/send-message`, { method: "POST", body: { role: "user", content: message(composeMessage(body.messages, false)), run: true }, timeoutMs: 90_000 })
+    delivering = true
+    await deliver(`${CONVERSATIONS}/${known}/send-message`, { role: "user", content: message(composeMessage(turns, false)), run: true })
     return true
   }
 
-  const begin = async () => {
+  // 个别账号的云端可能不接受客户端工具（比如默认智能体换成了别家的），那就退回普通对话，别让人聊不了。
+  const begin = async (local = tools.size > 0) => {
+    const withoutTools = () => {
+      onActivity("OpenHands 没有接受客户端工具，这次只能在云端沙箱里工作")
+      return begin(false)
+    }
     id = ""
     state = null
     cursor = undefined
     startTokens = null
     seen.clear()
-    const system = includeSystem ? systemText(body.messages) : ""
-    let task = await call(CONVERSATIONS, {
-      method: "POST",
-      timeoutMs: 90_000,
-      body: {
-        initial_message: { role: "user", content: message(composeMessage(body.messages, true)), run: true },
+    // 带工具时，工作目录和工具用法都写在客户端的系统提示词里，必须一起发。
+    const system = includeSystem || local ? systemText(body.messages) : ""
+    let task
+    try {
+      task = await deliver(CONVERSATIONS, {
+        initial_message: { role: "user", content: message(composeMessage(turns, true)), run: true },
         llm_model: `openhands/${model}`,
         title: titleOf(users[0]),
-        ...(system ? { system_message_suffix: system } : {}),
-      },
-    })
-    taskId = String(task?.id ?? "")
+        system_message_suffix: [local ? tools.rules : NO_LOCAL, system && `The app the user is chatting from adds:\n${system}`].filter(Boolean).join("\n\n"),
+        ...(local ? { client_tools: tools.specs } : {}),
+      })
+    } catch (e) {
+      if (local && (e?.upstream === 400 || e?.upstream === 422)) return withoutTools()
+      throw e
+    }
+    const taskId = String(task?.id ?? "")
     if (!taskId) throw fail(502, "OpenHands 没有返回会话启动信息")
     const until = Date.now() + t.startLimitMs
     let shown = ""
     while (task?.status !== "READY" || !task.app_conversation_id) {
+      if (task?.status === "ERROR" && local && /client.?tool/i.test(task.detail ?? "")) return withoutTools()
       if (task?.status === "ERROR") throw looksLikeCredits(task.detail) ? outOfCredits(task.detail) : fail(502, `云端会话启动失败${task.detail ? `：${redact(task.detail)}` : ""}`)
       if (task?.status && task.status !== shown) {
         shown = task.status
@@ -182,6 +205,8 @@ export async function runTurn({ key, account = "", body, store, signal, fetchImp
     let text = ""
     let error = ""
     let endedAt = 0
+    const calls = []
+    let interruptedAt = 0
     for (;;) {
       const now = await conversation(id)
       if (now) state = now
@@ -193,6 +218,14 @@ export async function runTurn({ key, account = "", body, store, signal, fetchImp
           continue
         }
         if (!open) continue
+        const requested = readCall(e, tools)
+        if (requested) {
+          calls.push(requested)
+          onActivity(readEvent({ ...e, tool_name: `本地 ${requested.function.name}` }).activity)
+          continue
+        }
+        // 发出调用之后说的话都是在没有结果时说的，不能给用户看。
+        if (calls.length) continue
         const part = readEvent(e)
         if (part.activity) onActivity(part.activity)
         if (part.text) {
@@ -207,6 +240,15 @@ export async function runTurn({ key, account = "", body, store, signal, fetchImp
       if (state?.sandbox_status === "ERROR" || state?.sandbox_status === "MISSING") throw fail(502, `云端沙箱已停止：${conversationUrl(id)}`)
       const ended = ENDED.has(status) || state?.sandbox_status === "PAUSED"
       if (!ended || events.length) endedAt = 0
+      if (calls.length && !ended) {
+        // 云端不会等结果，先让它停下；停不了也没关系，它会自己说完这一轮。
+        if (!interruptedAt) {
+          interruptedAt = Date.now()
+          await interrupt(state, { fetchImpl, signal }).catch(() => {})
+          continue
+        }
+        if (Date.now() - interruptedAt > t.graceMs) return { text, calls }
+      }
       if (ended) {
         endedAt ||= Date.now()
         if (error) throw looksLikeCredits(error) ? outOfCredits(error) : fail(502, `OpenHands 执行出错：${redact(error)}`)
@@ -215,6 +257,7 @@ export async function runTurn({ key, account = "", body, store, signal, fetchImp
           onText(note)
           return { text: text + note }
         }
+        if (calls.length && !events.length) return { text, calls }
         // 出正文后再确认一次没有新事件，才算说完。
         if (text && !events.length) return { text }
         if (Date.now() - endedAt > t.graceMs) throw fail(502, `云端会话结束了（${status ?? state?.sandbox_status}），但没有给出回复：${conversationUrl(id)}`)
@@ -236,50 +279,58 @@ export async function runTurn({ key, account = "", body, store, signal, fetchImp
     return { prompt_tokens: input, completion_tokens: output, total_tokens: input + output }
   }
 
-  const known = users.length > 1 ? store.get(conversationKey(account, model, users.slice(0, -1))) : undefined
-  const go = async () => {
-    try {
-      let continued = false
-      if (known) {
-        try {
-          continued = await resume(known)
-        } catch (e) {
-          // 404/410：会话或沙箱已经没了，消息没有送达，可以放心新开。
-          if (e?.upstream !== 404 && e?.upstream !== 410) throw e
-        }
+  const from = stateOf(scope, turns.known)
+  const known = from && store.take(from)
+  let continued = false
+  try {
+    if (known) {
+      try {
+        continued = await resume(known)
+      } catch (e) {
+        // 404/410：会话或沙箱已经没了，消息没有送达，可以放心新开。
+        if (e?.upstream !== 404 && e?.upstream !== 410) throw e
       }
-      if (!continued) await begin()
-      const out = await follow(continued)
-      store.set(keyAfter, id)
-      return { ...out, id, usage: usage() }
-    } catch (e) {
-      if (signal?.aborted) {
-        void stopRemote({ key, id, taskId, fetchImpl, timing: t }).catch(() => {})
-        throw cancelled()
-      }
-      throw e
     }
+    if (!continued) await begin()
+    const out = await follow(continued)
+    store.put(stateKey(scope, { users, reply: out.text, callIds: out.calls?.map((c) => c.id) }), id)
+    return { ...out, id, usage: usage() }
+  } catch (e) {
+    const lost = ["timeout", "network_error"].includes(e?.code) || e?.upstream === 500 || e?.upstream === 504
+    if (known && !continued && id === known) {
+      // 消息确定没送达就把会话放回去，下次还能接着聊；说不清有没有送达就让它停下，免得同一件事做两遍。
+      if (!delivering || (!signal?.aborted && !lost)) store.put(from, known)
+      else if (!signal?.aborted) void stopRemote({ key, id, pending, fetchImpl, timing: t }).catch(() => {})
+    }
+    if (!signal?.aborted) throw e
+    if (id !== known || delivering) void stopRemote({ key, id, pending, fetchImpl, timing: t }).catch(() => {})
+    throw cancelled()
   }
-  return known ? withLock(known, go) : go()
+}
+
+// 只用该沙箱自己的临时钥匙，不会把账号 Key 发给沙箱。
+async function interrupt(state, { fetchImpl = globalThis.fetch, signal } = {}) {
+  if (!state?.conversation_url || !state.session_api_key) return false
+  const url = new URL(`${state.conversation_url.replace(/\/+$/, "")}/interrupt`)
+  if (url.protocol !== "https:") return false
+  const limit = AbortSignal.timeout(15_000)
+  const res = await fetchImpl(url.toString(), { method: "POST", headers: { "x-session-api-key": state.session_api_key }, signal: signal ? AbortSignal.any([signal, limit]) : limit })
+  return res.ok
 }
 
 // 客户端取消后，让云端也停下，避免继续消耗积分。
-export async function stopRemote({ key, id, taskId, fetchImpl = globalThis.fetch, timing = TIMING }) {
+export async function stopRemote({ key, id, pending, fetchImpl, timing = TIMING }) {
   const until = Date.now() + timing.startLimitMs
-  while (!id && taskId && Date.now() < until) {
-    const task = (await api(`${CONVERSATIONS}/start-tasks`, { key, query: { ids: taskId }, fetchImpl }))?.[0]
+  // 取消时请求可能还在路上，等它落定才知道要停哪个会话。
+  const sent = await Promise.resolve(pending).catch(() => undefined)
+  while (!id && sent?.id && Date.now() < until) {
+    const task = (await api(`${CONVERSATIONS}/start-tasks`, { key, query: { ids: sent.id }, fetchImpl }))?.[0]
     if (task?.status === "ERROR") return false
     if (task?.status === "READY") id = task.app_conversation_id
     else await sleep(timing.slowPollMs)
   }
   if (!id) return false
-  const now = (await api(CONVERSATIONS, { key, query: { ids: id }, fetchImpl }))?.[0]
-  if (!now?.conversation_url || !now.session_api_key) return false
-  const url = new URL(`${now.conversation_url.replace(/\/+$/, "")}/interrupt`)
-  if (url.protocol !== "https:") return false
-  // 这里只用该沙箱自己的临时钥匙，不会把账号 Key 发给沙箱。
-  const res = await fetchImpl(url.toString(), { method: "POST", headers: { "x-session-api-key": now.session_api_key }, signal: AbortSignal.timeout(15_000) })
-  return res.ok
+  return interrupt((await api(CONVERSATIONS, { key, query: { ids: id }, fetchImpl }))?.[0], { fetchImpl })
 }
 
 export async function handleChat({ body, signal, showActivity = true, ...rest }) {
@@ -291,7 +342,7 @@ export async function handleChat({ body, signal, showActivity = true, ...rest })
       return Response.json({
         ...base,
         object: "chat.completion",
-        choices: [{ index: 0, message: { role: "assistant", content: out.text, ...(showActivity && activity.length ? { reasoning_content: activity.join("\n") } : {}) }, finish_reason: "stop" }],
+        choices: [{ index: 0, message: { role: "assistant", content: out.calls ? out.text || null : out.text, ...(out.calls ? { tool_calls: out.calls } : {}), ...(showActivity && activity.length ? { reasoning_content: activity.join("\n") } : {}) }, finish_reason: out.calls ? "tool_calls" : "stop" }],
         usage: out.usage,
       })
     } catch (e) {
@@ -322,7 +373,8 @@ export async function handleChat({ body, signal, showActivity = true, ...rest })
           onText: (x) => chunk({ content: x }),
           onActivity: showActivity ? (x) => chunk({ reasoning_content: `${x}\n` }) : undefined,
         })
-        chunk({}, "stop", { usage: out.usage })
+        if (out.calls) chunk({ tool_calls: out.calls.map((c, index) => ({ index, ...c })) })
+        chunk({}, out.calls ? "tool_calls" : "stop", { usage: out.usage })
         write("data: [DONE]\n\n")
       } catch (e) {
         if (e?.name !== "AbortError") send({ error: { message: redact(e?.message ?? e), type: e?.type ?? "openhands_bridge_error", code: e?.code ?? "" } })

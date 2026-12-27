@@ -9,26 +9,26 @@ export const DEFAULT_MODELS = [
 
 export const bareModel = (id) => String(id ?? "").trim().replace(/^openhands-bridge\//, "").replace(/^openhands\//, "")
 
-export function modelInfo({ id, free }) {
+export function modelInfo({ id, free }, { tools = true } = {}) {
   return {
     id,
     name: free ? `${id}（免费）` : id,
     attachment: false,
     reasoning: true,
     temperature: false,
-    // 工具在 OpenHands 云端沙箱里运行，客户端的工具用不上。
-    tool_call: false,
+    // 客户端的工具会转给云端智能体，由客户端在本机执行。
+    tool_call: tools,
     modalities: { input: ["text"], output: ["text"] },
     limit: { context: 200000, output: 32000 },
     ...(free ? { cost: { input: 0, output: 0 } } : {}),
   }
 }
 
-export const catalog = (models) => Object.fromEntries(models.map((m) => [m.id, modelInfo(m)]))
+export const catalog = (models, options) => Object.fromEntries(models.map((m) => [m.id, modelInfo(m, options)]))
 
 // provider.models 钩子用的写法（OpenCode 内部形状）。
-export const runtimeCatalog = (models) => Object.fromEntries(models.map((m) => {
-  const info = modelInfo(m)
+export const runtimeCatalog = (models, options) => Object.fromEntries(models.map((m) => {
+  const info = modelInfo(m, options)
   const modes = { text: true, image: false, audio: false, video: false, pdf: false }
   return [m.id, {
     id: m.id,
@@ -40,7 +40,7 @@ export const runtimeCatalog = (models) => Object.fromEntries(models.map((m) => {
     options: {},
     cost: { input: 0, output: 0, cache: { read: 0, write: 0 } },
     limit: info.limit,
-    capabilities: { temperature: false, reasoning: true, attachment: false, toolcall: false, input: modes, output: modes, interleaved: false },
+    capabilities: { temperature: false, reasoning: true, attachment: false, toolcall: info.tool_call, input: modes, output: modes, interleaved: false },
     release_date: "",
     variants: {},
   }]

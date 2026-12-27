@@ -35,7 +35,13 @@ export const PROVIDER_OPTIONS = [
   {
     key: "include_system",
     label: "转发系统提示词",
-    description: "新对话附带客户端的系统提示词。编程客户端的提示词很长，还会提到云端没有的工具，默认不发",
+    description: "普通对话也附带客户端的系统提示词，默认不发。用到客户端工具时一定会附带，因为工作目录和工具用法写在里面",
     default: false,
+  },
+  {
+    key: "client_tools",
+    label: "允许使用客户端工具",
+    description: "让云端智能体通过你的客户端读写本地文件、使用 MCP 等工具，由客户端在本机执行，读到的内容会发给 OpenHands。关闭后只在云端沙箱里工作",
+    default: true,
   },
 ]

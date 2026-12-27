@@ -70,6 +70,7 @@ export async function OpenHandsBridgePlugin({ magpie } = {}, pluginOptions = {})
               signal: init.signal ?? request.signal,
               showActivity: option("show_activity"),
               includeSystem: option("include_system"),
+              clientTools: option("client_tools"),
             })
           },
         }
@@ -103,7 +104,7 @@ export async function OpenHandsBridgePlugin({ magpie } = {}, pluginOptions = {})
         website: WEBSITE,
         keysUrl: KEYS_URL,
         ...was,
-        models: { ...catalog(DEFAULT_MODELS), ...was.models },
+        models: { ...catalog(DEFAULT_MODELS, { tools: option("client_tools") }), ...was.models },
       }
     },
 
@@ -111,14 +112,15 @@ export async function OpenHandsBridgePlugin({ magpie } = {}, pluginOptions = {})
       id: PROVIDER_ID,
       // 必须返回以模型 id 为键的对象，返回数组会变成 openhands-bridge/0、/1…
       async models(provider, { auth, signal } = {}) {
-        if (!signedIn(auth)) return provider?.models ?? runtimeCatalog(DEFAULT_MODELS)
+        const tools = option("client_tools")
+        if (!signedIn(auth)) return provider?.models ?? runtimeCatalog(DEFAULT_MODELS, { tools })
         try {
           const live = await liveModels(auth.key, { freeOnly: option("free_only"), signal })
           if (!live.length) throw new Error("OpenHands 没有返回可用模型")
-          return runtimeCatalog(live)
+          return runtimeCatalog(live, { tools })
         } catch (e) {
           if (e?.signIn === "expired") throw e
-          return Object.assign({ ...(provider?.models ?? runtimeCatalog(DEFAULT_MODELS)) }, { [FELL_BACK]: true, [FELL_BACK_WHY]: e?.message || "读取模型列表失败，显示的是内置列表" })
+          return Object.assign({ ...(provider?.models ?? runtimeCatalog(DEFAULT_MODELS, { tools })) }, { [FELL_BACK]: true, [FELL_BACK_WHY]: e?.message || "读取模型列表失败，显示的是内置列表" })
         }
       },
     },
